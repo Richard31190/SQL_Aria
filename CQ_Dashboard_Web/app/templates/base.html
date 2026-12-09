@@ -75,11 +75,19 @@
 
         <!-- Footer sidebar -->
         <div class="p-4 border-t border-slate-800 flex items-center justify-between text-xs text-slate-400 shrink-0">
-            <span>IUCT Oncopole</span>
-            <button id="theme-toggle" class="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white focus:outline-none">
+            <!-- Libellé synchronisé avec l'état du bouton : indique le thème ACTIF -->
+            <span id="theme-label" class="select-none">Mode sombre</span>
+            <button id="theme-toggle" class="p-2 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-white focus:outline-none"
+                    title="Basculer le thème" aria-label="Basculer entre le mode sombre et le mode clair">
                 <i id="theme-toggle-dark-icon" class="fa-solid fa-moon text-base"></i>
                 <i id="theme-toggle-light-icon" class="fa-solid fa-sun text-base hidden text-yellow-400"></i>
             </button>
+        </div>
+
+        <!-- Logo animé Oncopole (lecture toutes les 2 min, sens des pétales alterné)
+             Fond transparent : le logo prend exactement la couleur de la sidebar. -->
+        <div class="px-3 pb-3 shrink-0">
+            <div id="oncopole-logo" class="w-full"></div>
         </div>
     </aside>
 
@@ -93,18 +101,28 @@
         const themeToggleBtn = document.getElementById('theme-toggle');
         const darkIcon = document.getElementById('theme-toggle-dark-icon');
         const lightIcon = document.getElementById('theme-toggle-light-icon');
+        const themeLabel = document.getElementById('theme-label');
 
-        if (document.documentElement.classList.contains('dark')) {
-            lightIcon.classList.remove('hidden');
-        } else {
-            darkIcon.classList.remove('hidden');
+        // Met icône + libellé en accord avec le thème réellement affiché
+        function syncThemeToggle() {
+            const isDark = document.documentElement.classList.contains('dark');
+            if (isDark) {
+                lightIcon.classList.remove('hidden');   // icône soleil = action proposée
+                darkIcon.classList.add('hidden');
+            } else {
+                darkIcon.classList.remove('hidden');
+                lightIcon.classList.add('hidden');
+            }
+            if (themeLabel) {
+                // Le texte décrit le thème ACTIF
+                themeLabel.textContent = isDark ? 'Mode sombre' : 'Mode clair';
+            }
         }
+
+        syncThemeToggle();
 
         if (themeToggleBtn) {
             themeToggleBtn.addEventListener('click', function () {
-                darkIcon.classList.toggle('hidden');
-                lightIcon.classList.toggle('hidden');
-
                 if (document.documentElement.classList.contains('dark')) {
                     document.documentElement.classList.remove('dark');
                     localStorage.setItem('color-theme', 'light');
@@ -112,9 +130,19 @@
                     document.documentElement.classList.add('dark');
                     localStorage.setItem('color-theme', 'dark');
                 }
+                syncThemeToggle();
             });
         }
     </script>
+
+    <!-- Logo animé Oncopole (autonome, sans dépendance réseau) -->
+    <script src="{{ url_for('static', filename='oncopole_logo.js') }}"></script>
+    <script>
+        if (window.OncopoleLogo) {
+            window.OncopoleLogo.mount('#oncopole-logo', { intervalMs: 120000 }); // 2 minutes
+        }
+    </script>
+
     {% block scripts %}{% endblock %}
 </body>
 </html>
