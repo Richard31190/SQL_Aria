@@ -585,11 +585,11 @@
     function copyToClipboard(text, button) {
         if (!text || text === '-' || text === '—') return;
 
-        navigator.clipboard.writeText(text).then(() => {
+        const confirmCopied = () => {
             const original = button.innerHTML;
             button.innerHTML = `
             <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 text-emerald-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/>
+                <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
             </svg>`;
             button.classList.add('bg-emerald-50', 'dark:bg-emerald-900/40');
             button.title = 'Copié !';
@@ -599,9 +599,10 @@
                 button.classList.remove('bg-emerald-50', 'dark:bg-emerald-900/40');
                 button.title = 'Copier le chemin complet';
             }, 1800);
-        }).catch(err => {
-            console.error('Erreur copie presse-papier :', err);
-            // Fallback pour les contextes non-HTTPS / anciens navigateurs
+        };
+
+        const fallbackCopy = () => {
+            // Presse-papiers classique : fonctionne en http:// (pas de contexte sécurisé)
             try {
                 const ta = document.createElement('textarea');
                 ta.value = text;
@@ -611,12 +612,25 @@
                 ta.select();
                 document.execCommand('copy');
                 document.body.removeChild(ta);
-                button.title = 'Copié !';
-                setTimeout(() => { button.title = 'Copier le chemin complet'; }, 1800);
+                confirmCopied();
             } catch (e2) {
                 console.error('Fallback copie échoué :', e2);
             }
-        });
+        };
+
+        // IMPORTANT : navigator.clipboard n'existe PAS hors contexte sécurisé
+        // (http:// sur le réseau local) — tester AVANT, sinon TypeError synchrone
+        // et le bouton ne fait rien du tout.
+        try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+                navigator.clipboard.writeText(text).then(confirmCopied).catch(fallbackCopy);
+            } else {
+                fallbackCopy();
+            }
+        } catch (err) {
+            console.error('Erreur copie presse-papier :', err);
+            fallbackCopy();
+        }
     }
 
 

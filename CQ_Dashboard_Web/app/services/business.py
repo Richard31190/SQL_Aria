@@ -20,9 +20,11 @@ from sqlalchemy import text
 from flask import current_app
 
 from app.models_local import db_local, CQTab, CQMachine, ScanCache, Setting
+from app.services.diag import diag, process_identity
 
 # Horodatage et verrous du scan réseau
 _LAST_SCAN_TIME = None
+_WALK_ERR_COUNT = 0
 _SCAN_LOCK = threading.Lock()
 _IS_SCANNING = False
 
@@ -73,6 +75,21 @@ def _clean_ipp(ipp_str: str) -> str:
         return ""
     cleaned = str(ipp_str).strip().lstrip("0")
     return cleaned if cleaned else "0"
+
+
+def win_long_path(path: str) -> str:
+    """Contourne la limite Windows MAX_PATH (260 car.) via le préfixe \\\\?\\.
+    Inerte sur les autres OS. Ne lève jamais d'exception."""
+    try:
+        if os.name != "nt" or not path:
+            return path
+        if path.startswith("\\\\?\\"):
+            return path
+        if path.startswith("\\\\"):
+            return "\\\\?\\UNC\\" + path[2:]
+        return "\\\\?\\" + path
+    except Exception:
+        return path
 
 
 def _normalize_ext(ext: str) -> str:
@@ -178,26 +195,40 @@ def get_mysql_connection(cfg: dict = None):
         cfg = get_aria_mysql_config()
 
     if _MYSQL_DRIVER == "connector":
-        conn = _mysql_connector.connect(
-            host=cfg.get("host"),
-            user=cfg.get("user"),
-            password=cfg.get("password"),
-            database=cfg.get("database"),
-            port=int(cfg.get("port", 3306)),
-        )
-        return conn, conn.cursor(dictionary=True)
+        try:
+            conn = _mysql_connector.connect(
+                host=cfg.get("host"),
+                user=cfg.get("user"),
+                password=cfg.get("password"),
+                database=cfg.get("database"),
+                port=int(cfg.get("port", 3306)),
+            )
+            return conn, conn.cursor(dictionary=True)
+        except Exception as e:
+            diag(
+                f"[ARIA MySQL] ECHEC connexion {cfg.get('user')}@{cfg.get('host')}:{cfg.get('port')}"
+                f"/{cfg.get('database')} (driver=connector) : {e}"
+            )
+            raise
 
     if _MYSQL_DRIVER == "pymysql":
-        conn = _pymysql.connect(
-            host=cfg.get("host"),
-            user=cfg.get("user"),
-            password=cfg.get("password"),
-            database=cfg.get("database"),
-            port=int(cfg.get("port", 3306)),
-            cursorclass=_DictCursor,
-            charset="utf8mb4",
-        )
-        return conn, conn.cursor()
+        try:
+            conn = _pymysql.connect(
+                host=cfg.get("host"),
+                user=cfg.get("user"),
+                password=cfg.get("password"),
+                database=cfg.get("database"),
+                port=int(cfg.get("port", 3306)),
+                cursorclass=_DictCursor,
+                charset="utf8mb4",
+            )
+            return conn, conn.cursor()
+        except Exception as e:
+            diag(
+                f"[ARIA MySQL] ECHEC connexion {cfg.get('user')}@{cfg.get('host')}:{cfg.get('port')}"
+                f"/{cfg.get('database')} (driver=pymysql) : {e}"
+            )
+            raise
 
     raise RuntimeError("Aucun driver MySQL (mysql-connector-python ou pymysql).")
 
@@ -324,12 +355,16 @@ def find_patient_folder_info(dirpath: str, root_path: str):
     else:
         parts = [p for p in rel.replace("/", os.sep).split(os.sep) if p and p != "."]
 
-    for part in parts:
+    for idx, part in enumerate(parts):
         ipps = extract_ipp_candidates(part)
         if ipps:
             clean_ipps = list(set(_clean_ipp(i) for i in ipps if _clean_ipp(i)))
             if clean_ipps:
-                return part, clean_ipps
+                # Chemin relatif COMPLET jusqu'au dossier patient (y compris les
+                # niveaux intermédiaires comme une année) — sinon le chemin
+                # reconstitué est faux/incomplet.
+                rel_folder = os.sep.join(parts[:idx + 1])
+                return rel_folder, clean_ipps
 
     return None, []
 
@@ -506,7 +541,11 @@ def _extract_dicom_energy(file_path: str) -> str:
         return ""
     try:
         import pydicom
-        ds = pydicom.dcmread(file_path, stop_before_pixels=True, force=True)
+        try:
+            ds = pydicom.dcmread(file_path, stop_before_pixels=True, force=True)
+        except Exception:
+            # 2e essai en contournant MAX_PATH (fichiers profonds sur UNC)
+            ds = pydicom.dcmread(win_long_path(file_path), stop_before_pixels=True, force=True)
 
         beam_seq = getattr(ds, "BeamSequence", None)
         if beam_seq and len(beam_seq) > 0:
@@ -649,13 +688,25 @@ def business_days_between(d1: datetime, d2: datetime) -> int:
 # Scan Réseau Atomique & Non-Bloquant
 # ===========================================================================
 
+def _scan_walk_error(err):
+    """os.walk onerror : journalise un refus d'accès puis CONTINUER (lève aucune exception)."""
+    global _WALK_ERR_COUNT
+    try:
+        _WALK_ERR_COUNT += 1
+        diag(f"[SCAN] Lecture REFUSEE : {getattr(err, 'filename', '?')} ({err})")
+    except Exception:
+        pass
+
+
 def perform_network_scan() -> int:
     """
     Scan réseau RAPIDE : indexe uniquement les fichiers (extensions Admin)
     + énergie DICOM. AUCUNE lecture ScandiDos ici.
     """
-    global _LAST_SCAN_TIME
+    global _LAST_SCAN_TIME, _WALK_ERR_COUNT
+    _WALK_ERR_COUNT = 0
     print("=== DEBUT perform_network_scan ===")
+    diag(f"[SCAN] Démarrage du scan réseau | compte : {process_identity()}")
 
     settings = get_global_settings()
     try:
@@ -687,6 +738,10 @@ def perform_network_scan() -> int:
     seen_keys = set()
     patient_energies = {}
     new_scans = []
+    # Compteurs de diagnostic : racines réseau configurées / lisibles / refusées
+    roots_total = 0
+    roots_ok = 0
+    roots_ko = 0
 
     for tab in tabs:
         cfg = tab._get_config() if hasattr(tab, "_get_config") else {}
@@ -715,8 +770,22 @@ def perform_network_scan() -> int:
             grouped_by_year = bool(getattr(tab, "grouped_by_year", False) or grouped_by_year)
 
         for base_path in network_paths:
-            if not os.path.isdir(base_path):
+            roots_total += 1
+            root_error = None
+            try:
+                os.stat(base_path)
+            except OSError as e:
+                root_error = str(e)
+            if root_error is None and not os.path.isdir(base_path):
+                root_error = "n'est pas un dossier"
+            if root_error is not None:
+                roots_ko += 1
+                diag(
+                    f"[SCAN] RACINE INACCESSIBLE ou inexistante : {base_path} "
+                    f"({root_error}) — droits PARTAGE + NTFS du compte {process_identity()} ?"
+                )
                 continue
+            roots_ok += 1
 
             display_root = os.path.basename(os.path.normpath(base_path))
 
@@ -732,7 +801,7 @@ def perform_network_scan() -> int:
                 root_paths_to_scan.append(base_path)
 
             for root_path in root_paths_to_scan:
-                for dirpath, dirnames, filenames in os.walk(root_path):
+                for dirpath, dirnames, filenames in os.walk(root_path, onerror=_scan_walk_error):
                     rel = os.path.relpath(dirpath, root_path)
                     depth = 0 if rel == "." else len(rel.split(os.sep))
                     if depth > scan_depth:
@@ -792,6 +861,25 @@ def perform_network_scan() -> int:
                             )
                             new_scans.append(sc)
 
+    # GARDE-FOU : ne PAS vider le cache existant dans les deux cas suspects :
+    #  1) aucune racine réseau n'était lisible ;
+    #  2) aucun fichier indexé MAIS des erreurs de lecture ont eu lieu
+    #     (racines "visibles" mais contenu non listable = droits insuffisants).
+    if roots_total > 0 and roots_ok == 0:
+        _LAST_SCAN_TIME = datetime.now()
+        diag(
+            f"[SCAN] AUCUNE racine accessible ({roots_total} configurée(s)) — "
+            f"cache EXISTANT CONSERVE (aucune suppression). Compte : {process_identity()}"
+        )
+        return 0
+    if not new_scans and _WALK_ERR_COUNT > 0:
+        _LAST_SCAN_TIME = datetime.now()
+        diag(
+            f"[SCAN] 0 fichier indexé avec {_WALK_ERR_COUNT} erreur(s) de lecture — "
+            f"cache EXISTANT CONSERVE (aucune suppression). Compte : {process_identity()}"
+        )
+        return 0
+
     # MISE À JOUR ATOMIQUE DU CACHE EN BASE DE DONNÉES
     try:
         ScanCache.query.delete()
@@ -799,6 +887,10 @@ def perform_network_scan() -> int:
         db_local.session.commit()
         _LAST_SCAN_TIME = datetime.now()
         print(f"=== FIN SCAN ATOMIQUE : {len(new_scans)} fichiers indexés ===")
+        diag(
+            f"[SCAN] Bilan : racines {roots_ok} lisible(s) / {roots_ko} refusée(s) "
+            f"sur {roots_total} | {len(new_scans)} fichier(s) indexé(s)"
+        )
         return len(new_scans)
     except Exception as e:
         print(f"[ScanCache Error] {e}")
@@ -1612,7 +1704,14 @@ def build_dashboard_data(tab_name=None) -> dict:
     # GESTION DES SCANS RÉSEAU
     cache_count = ScanCache.query.count()
     if cache_count == 0:
-        perform_network_scan()
+        # Cache vide : ne rescanner qu'à la cadence normale (et non à chaque
+        # construction d'onglet / cycle), sinon le NAS est martelé en boucle
+        # quand le scan ne trouve rien (droits insuffisants).
+        if (
+            _LAST_SCAN_TIME is None
+            or datetime.now() - _LAST_SCAN_TIME > timedelta(minutes=scan_interval_min)
+        ):
+            perform_network_scan()
     else:
         if _LAST_SCAN_TIME is None:
             _LAST_SCAN_TIME = datetime.now()

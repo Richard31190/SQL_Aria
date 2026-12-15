@@ -124,22 +124,52 @@ def get_dicom_info():
     from pydicom.sequence import Sequence
     from pydicom.dataelem import DataElement
 
-    # 1. Lister tous les fichiers DICOM du patient
+    # 1. Lister tous les fichiers DICOM du patient (en contournant MAX_PATH)
+    from app.services.business import win_long_path, _clean_ipp
+
+    def _usable(p):
+        """Chemin réellement utilisable : teste aussi la forme longue Windows."""
+        if not p:
+            return None
+        if os.path.exists(p):
+            return p
+        alt = win_long_path(p)
+        if alt != p and os.path.exists(alt):
+            return alt
+        return None
+
     available_scans = []
+    matched_rows = []
     if ipp:
+        ipp_c = (ipp or "").strip()
+        cands = {ipp_c, ipp_c.lstrip("0") or ipp_c, _clean_ipp(ipp_c) or ipp_c}
+        like_p = f"%{ipp_c.lstrip('0') or ipp_c}%"
         scans = ScanCache.query.filter(
             ScanCache.file_type == ".dcm",
-            (ScanCache.patient_id == ipp) | (ScanCache.patient_id.like(f"%{ipp.lstrip('0')}%"))
+            (ScanCache.patient_id.in_(list(cands))) | (ScanCache.patient_id.like(like_p))
         ).all()
-        
+        matched_rows = scans
+
         for s in scans:
-            if s.file_path and os.path.exists(s.file_path):
+            usable = _usable(s.file_path)
+            if usable:
                 available_scans.append({
-                    "path": s.file_path,
+                    "path": usable,
                     "name": os.path.basename(s.file_path)
                 })
 
     if not available_scans and not target_path:
+        if matched_rows:
+            # Des fichiers SONT indexés mais aucun n'est lisible : le dire clairement
+            # (droits, session réseau ou chemin > 260 caractères).
+            ex = matched_rows[0].file_path or "?"
+            return jsonify({
+                "error": (
+                    f"{len(matched_rows)} fichier(s) DICOM sont indexés pour ce patient "
+                    f"mais INACCESSIBLES depuis le serveur (droits, session réseau ou "
+                    f"chemin trop long). Exemple : {ex}"
+                )
+            }), 404
         return jsonify({"error": "Aucun fichier DICOM introuvable sur le réseau pour ce patient"}), 404
 
     # 2. Sélectionner le fichier : Priorité absolue au RTPLAN (fichiers commencant par RP ou de modalité RTPLAN)
@@ -164,8 +194,13 @@ def get_dicom_info():
             if not selected_path:
                 selected_path = available_scans[0]["path"]
 
-    if not selected_path or not os.path.exists(selected_path):
+    if not selected_path:
         return jsonify({"error": "Fichier DICOM sélectionné introuvable"}), 404
+    usable_sel = _usable(selected_path)
+    if usable_sel:
+        selected_path = usable_sel
+    else:
+        return jsonify({"error": f"Fichier DICOM sélectionné introuvable : {selected_path}"}), 404
 
     try:
         ds = pydicom.dcmread(selected_path, stop_before_pixels=True, force=True)
