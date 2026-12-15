@@ -1,75 +1,44 @@
 ================================================================
-CQ Dashboard - Correctifs visualiseur DICOM + bouton copie
+CQ Dashboard - Correctif chemin copié (dossier année manquant)
 ================================================================
 
-CONTENU (3 fichiers) :
-    app\routes\main.py            <-- remplacé
-    app\services\business.py      <-- remplacé
-    app\templates\dashboard.html  <-- remplacé
+CONTENU (1 fichier) :
+    app\services\business.py    <-- à remplacer
 
-PRÉREQUIS : les patches Cache + Diagnostic V2 déjà installés.
-Recompiler l'exécutable (PyInstaller), remplacer sur le serveur,
-redémarrer le service. Après redémarrage, laisser tourner UN cycle
-de scan (~4 min) pour que le cache se reconstruise avec les chemins
-corrigés.
+Prérequis : patches Cache + Diagnostic V2 + DICOM/Copie installés.
+Recompiler l'exécutable, remplacer sur le serveur, redémarrer le
+service, puis laisser UN cycle de scan (~4 min) : le cache se
+reconstruit avec les chemins corrigés.
 
 ----------------------------------------------------------------
-1) BUG 1 : "Aucun fichier DICOM introuvable" alors que le
-   compteur affiche le bon nombre
+1) BUG
 ----------------------------------------------------------------
-CAUSE : le compteur .DCM compte les fichiers INDEXÉS (noms lus sur
-le réseau), mais le visualiseur exige en plus que chaque fichier
-soit accessible via os.path.exists(). Sous Windows, un chemin UNC
-long (> 260 caractères : serveur + dossiers + nom de fichier DICOM)
-fait échouer ce test MÊME si le scan a bien listé le dossier.
+Avec l'option "classé par années" (Administration), le chemin
+copié perdait le dossier de l'année :
+    AVANT : \\srv015\...\Patients_RA\BONNAFOUS_201807265
+    APRES : \\srv015\...\Patients_RA\2026\BONNAFOUS_201807265
 
-CORRECTIFS :
-- Contournement de la limite MAX_PATH (préfixe \\?\UNC\...) pour
-  l'existence des fichiers ET la lecture pydicom (visualiseur +
-  extraction d'énergie au scan).
-- Si des fichiers sont indexés mais inaccessibles, le message le
-  dit clairement avec un exemple de chemin :
-  "N fichier(s) DICOM sont indexés ... mais INACCESSIBLES depuis
-   le serveur (droits, session réseau ou chemin trop long).
-   Exemple : \\..."  ->  cette ligne suffit à diagnostiquer la
-   cause réelle si elle persiste.
-- Recherche par IPP élargie (zéros initiaux tolérés).
+CAUSE : en mode "par années", le scan explore la racine
+configurée PLUS le dossier année comme point de départ ; le
+dossier patient était donc mesuré à partir de l'année, et la
+reconstitution (racine + dossier patient) sautait ce niveau.
+
+CORRECTIF : le chemin relatif du dossier patient est désormais
+calculé depuis la racine configurée (année incluse). Bonus : si
+aucun dossier patient n'est identifiable dans le chemin, le
+dossier scanné est utilisé (la copie pointe au moins au bon
+endroit).
 
 ----------------------------------------------------------------
-2) BUG 2 : le bouton copier le chemin réseau ne copie rien
-   ("rien ou n'importe quoi")
+2) TESTS EFFECTUÉS
 ----------------------------------------------------------------
-CAUSE A ("rien") : navigator.clipboard N'EXISTE PAS en http://
-sur le réseau local (contexte non sécurisé) -> exception synchrone
--> le code de secours n'était jamais appelé -> bouton mort.
-CAUSE B ("n'importe quoi") : le chemin reconstitué ne contenait
-que le nom du dossier patient, sans les niveaux intermédiaires
-(ex: l'année) -> chemin incomplet, donc faux.
-
-CORRECTIFS :
-- Copie robuste : détection + fallback presse-papiers classique
-  (fonctionne en http:// comme en https://), avec confirmation
-  visuelle.
-- patient_folder contient désormais le chemin relatif COMPLET
-  jusqu'au dossier patient -> le chemin copié est exact.
+- Base avec année + dossier patient -> chemin complet avec
+  l'année (PASS) : ...\base\2026\BONNAFOUS_201807265
+- Base sans regroupement par année -> identique à avant (PASS)
 
 ----------------------------------------------------------------
-3) TESTS EFFECTUÉS AVANT LIVRAISON
+3) VÉRIFICATION
 ----------------------------------------------------------------
-- IPP avec zéros initiaux -> fichier trouvé et affiché (PASS)
-- IPP exact -> trouvé (PASS)
-- Fichier indexé mais introuvable -> nouveau message honnête (PASS)
-- IPP inconnu -> ancien message conservé (PASS)
-- Chemin patient avec niveau année -> reconstitué complet (PASS)
-- Syntaxe JS vérifiée, page rendue sans erreur (PASS)
-
-----------------------------------------------------------------
-4) VÉRIFICATION SUR LE SERVEUR APRÈS INSTALLATION
-----------------------------------------------------------------
-1. Cliquer sur un compteur .DCM -> le dump du plan de traitement
-   doit s'ouvrir (au pire, un message avec un chemin EXACT à
-   nous renvoyer).
-2. Cliquer sur l'icône copie du dossier -> coller dans
-   l'Explorateur : le dossier doit s'ouvrir.
-3. Si un message "INACCESSIBLES" apparaît : renvoyer ce message
-   tel quel (il contient le chemin exact en cause).
+Après redémarrage + un cycle de scan : icône copie sur une ligne
+du tableau Patients_RA -> coller dans l'Explorateur -> le dossier
+s'ouvre et contient bien le niveau de l'année.

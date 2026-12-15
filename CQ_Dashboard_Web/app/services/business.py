@@ -366,6 +366,11 @@ def find_patient_folder_info(dirpath: str, root_path: str):
                 rel_folder = os.sep.join(parts[:idx + 1])
                 return rel_folder, clean_ipps
 
+    # Aucun dossier IPP identifiable : retourner le chemin relatif du dossier
+    # scanné, pour que le bouton "copier le chemin" pointe au bon endroit.
+    if parts:
+        return os.sep.join(parts), []
+
     return None, []
 
 
@@ -808,7 +813,11 @@ def perform_network_scan() -> int:
                         dirnames[:] = []
                         continue
 
-                    _folder_name, path_ipps = find_patient_folder_info(dirpath, root_path)
+                    # NOTE : on mesure le chemin relatif depuis base_path (racine
+                    # configurée), PAS depuis root_path — en mode "classé par
+                    # années", root_path = le dossier année et le niveau année
+                    # disparaîtrait du chemin reconstitué (copie fausse).
+                    _folder_name, path_ipps = find_patient_folder_info(dirpath, base_path)
 
                     for fname in filenames:
                         f_ext = _normalize_ext(os.path.splitext(fname)[1])
